@@ -31,6 +31,11 @@ with the pinned vLLM build. Graph, batching, and speculation entries describe
 code paths. A model smoke check does not qualify every feature combination.
 See [model recipes](model-recipes.md) and [performance](performance.md).
 
+SenseNova-Loop-9B has an experimental single-request text-only path. It was
+exercised on an RTX 5090 with the pinned vLLM `0.35.0rc0`, but the full-logit
+and state comparison against the checkpoint reference has not passed; see its
+[recipe](model-recipes.md#sensenova-loop-9b-experimental) for enforced limits.
+
 ## Feature Gates
 
 - Packed mixed prefill/Core execution requires Inkling loop metadata with

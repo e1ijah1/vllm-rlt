@@ -11,6 +11,7 @@ chosen loop depth.
 | Inkling-2 Mini Fixed Loop | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVIDIA CUDA, smoke-tested on B300 | Three passes |
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
+| SenseNova-Loop-9B | [sensenova/SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) | Experimental: single GPU, text-only, synchronous eager | Fixed two passes |
 
 ## Adaptive Computation
 
@@ -115,6 +116,62 @@ same checkpoint, task protocol, and generation limits when comparing
 depth and accuracy. Inspect committed depth rather than inferring it
 from the configured cap. [Ouro evaluation recipe](accuracy.md) ·
 [Ouro KV backfill](kv-cache.md#ouro-early-exit)
+
+## SenseNova-Loop-9B (Experimental)
+
+This adapter executes Prelude, two shared-weight Core passes and Coda as RLT
+operations. vLLM allocates separate full-attention and GDN cache entries for
+each visit. The initial path accepts text-only requests, one active sequence,
+BF16 weights and convolution state, and FP32 GDN recurrent state. Each prompt
+must fit in one prefill chunk: its token count must not exceed the effective
+scheduled-token budget, long-prefill threshold (when set), or the prefill window
+divided by the number of loop passes. Larger prompts are rejected; long-prompt
+chunking is not supported. A request that fits but temporarily lacks prefill
+capacity or KV blocks waits for resources.
+Requests whose prompt and bounded output cannot fit the KV cache are rejected.
+CUDA graphs, async scheduling, prefix caching, speculation, preemption, explicit
+KV cache budgets, KV transfer, LoRA, quantization and model parallelism are not
+supported.
+
+If model execution or sampling fails, destroy and rebuild the engine before
+serving another request. The worker refuses further execution after an error;
+the in-process engine can still accept queued requests, and its executor health
+check does not report the worker's quarantine.
+
+Loading rejects missing required model parameters and incomplete packed
+projection shards, as well as duplicate or unexpected checkpoint tensors.
+The separate visual tower, MTP tensors and unused training loop gate are
+excluded from this text-only path.
+
+Example using a locally available checkpoint:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm-rlt serve /models/SenseNova-Loop-9B \
+  --served-model-name sensenova --trust-remote-code \
+  --max-model-len 320 --max-num-seqs 1 --max-num-batched-tokens 128 \
+  --gpu-memory-utilization 0.80 --disable-prefix-caching \
+  --mamba-ssm-cache-dtype float32 --no-async-scheduling --enforce-eager
+```
+
+The formal BF16 checkpoint was exercised on an RTX 5090 with vLLM
+`0.34.1rc1.dev353` and Transformers `5.18.0`. Full logits were compared at
+the last prompt position and three teacher-forced decode positions against
+the checkpoint's own `modeling_sensenova_loop.py`. The predeclared threshold
+uses the largest measured reference batch-shape or 129-token chunking difference
+at each position; these measurements use different prompt lengths and do not
+establish a same-shape error bound.
+
+With the default FlashInfer GDN prefill backend, the 5-token case passed all
+four positions; the 65-token case failed at the prompt and first decode
+positions. Selecting the upstream `--gdn-prefill-backend triton` switched all
+42 GDN visits to Triton/FLA. The same frozen check then passed seven of eight
+positions; the 65-token case's second decode position still failed its mean
+error limit (0.0600 versus 0.0587). Its prompt-position mean error fell from
+0.1100 to 0.0736, while later-position improvements were not uniform. These
+results do not establish numerical parity, long-context accuracy, or production
+readiness.
+The tokenizer emits a regex warning in the tested environment; fix its version
+consistently on both sides before comparing text inputs.
 
 ## Choosing a Runtime Configuration
 

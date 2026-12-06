@@ -17,6 +17,12 @@
 
 ### Runtime
 
+- Added an experimental text-only SenseNova-Loop-9B adapter for single-GPU,
+  single-chunk, fixed two-pass, synchronous eager execution. Numerical parity
+  with the checkpoint reference is not yet established.
+  [Recipe and evidence](docs/model-recipes.md#sensenova-loop-9b-experimental).
+- Reject missing required SenseNova checkpoint parameters, including entire
+  missing unquantized projection modules that the upstream loader may exempt.
 - Added operation-level scheduling, dispatch-local ready views, and
   compatible mixed-depth Core batches on vLLM's engine and KV allocator.
 - Added a Model Runner V2 extension for loop execution, intermediate state

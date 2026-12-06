@@ -81,6 +81,7 @@ adapters execute the planned spans.
 | Inkling-2 Mini (Fixed Loop) | [CUDA SM10x](docs/model-recipes.md#inkling-2-mini-fixed-loop) | Three loops for prefill and decode. |
 | Inkling-2 Mini VarLoop | [CUDA SM10x](docs/model-recipes.md#inkling-2-mini-varloop) | Full-depth prefill and request-level decode depth. |
 | Ouro-1.4B | [CUDA](docs/model-recipes.md#ouro-14b) | Learned per-token exit with KV backfill. |
+| SenseNova-Loop-9B | [CUDA, experimental single-request eager](docs/model-recipes.md#sensenova-loop-9b-experimental) | Fixed two loops for text. |
 
 <p align="center">
   <picture>

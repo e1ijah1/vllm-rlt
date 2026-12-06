@@ -25,6 +25,16 @@ class LoopLayout:
     @classmethod
     def from_model_config(cls, model_config) -> "LoopLayout":
         text = model_config.hf_text_config
+        hf_config = getattr(model_config, "hf_config", None)
+        if getattr(hf_config, "model_type", None) == "sensenova_loop":
+            loop = getattr(hf_config, "loop_settings", None)
+            if (
+                not isinstance(loop, dict)
+                or loop.get("eval_count") != 2
+                or loop.get("counts") != [2]
+            ):
+                raise ValueError("SenseNova RLT requires a fixed two-pass loop")
+            return cls(2, True, True, False)
         if text.model_type == "ouro":
             return cls(text.total_ut_steps, False, False, True, early_exit=True)
         loop = getattr(text, "loop_config", None)

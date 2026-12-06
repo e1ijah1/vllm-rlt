@@ -81,6 +81,11 @@ class LoopScheduler(SchedulerInterface):
         model_config = vllm_config.model_config
         assert model_config is not None
         self.layout = LoopLayout.from_model_config(model_config)
+        self._sensenova = getattr(getattr(model_config, "hf_config", None), "model_type", None) == (
+            "sensenova_loop"
+        )
+        if self._sensenova and type(self) is not LoopScheduler:
+            raise ValueError("SenseNova requires the synchronous loop scheduler")
         self.max_model_len = model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
@@ -152,6 +157,7 @@ class LoopScheduler(SchedulerInterface):
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             collect_stats=collect_stats,
         )
+        self._needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         self._request_states: dict[str, _RequestState] = {}
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
@@ -194,6 +200,36 @@ class LoopScheduler(SchedulerInterface):
         if request.num_tokens < 1:
             raise VLLMValidationError("rlt requires a nonempty prompt")
         sampling = request.sampling_params
+        if self._sensenova:
+            limit = min(self.prefill_chunk_size, self.prefill_window // self.layout.num_loops)
+            if request.num_prompt_tokens > limit:
+                raise VLLMValidationError(
+                    f"SenseNova prompt has {request.num_prompt_tokens} tokens; single-chunk "
+                    f"prefill allows at most {limit}."
+                )
+            prompt_and_generation = min(
+                request.num_prompt_tokens + max(sampling.max_tokens - 1, 0),
+                self.max_model_len,
+            )
+            cache = self._kv_cache_manager
+            required_blocks = cache.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=prompt_and_generation,
+                new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=0,
+                num_local_computed_tokens=0,
+                num_tokens_main_model=prompt_and_generation,
+                apply_admission_cap=True,
+                prefill_end=request.num_prompt_tokens,
+            )
+            usable_blocks = cache.block_pool.num_gpu_blocks - 1
+            if required_blocks > usable_blocks:
+                raise VLLMValidationError(
+                    f"SenseNova request needs {required_blocks} KV blocks for its "
+                    f"prompt and bounded output; the cache holds at most {usable_blocks}. "
+                    "Lower max_tokens or max_model_len."
+                )
         if sampling.prompt_logprobs is not None or sampling.prompt_logprob_token_ids is not None:
             raise VLLMValidationError("prompt logprobs are not supported by the rlt scheduler")
         params = request.loop_params
@@ -230,6 +266,9 @@ class LoopScheduler(SchedulerInterface):
             set(),
         )
         output.discarded_states, self._discarded_states = self._discarded_states, {}
+        new_block_ids = self._kv_cache_manager.take_new_block_ids()
+        if self._needs_kv_cache_zeroing:
+            output.new_block_ids_to_zero = new_block_ids or None
         cached = output.scheduled_cached_reqs
         context_requests = 0
         context_tokens = 0
@@ -318,7 +357,11 @@ class LoopScheduler(SchedulerInterface):
         # A smaller legal entry can make progress under page pressure. Evict
         # only for running requests, after all non-preempting choices failed.
         blocked = sorted(failed.values(), key=ReadyWork.request_sort_key)
-        minimum = ((i, 1, False) for i in blocked if i.prefill and i.token_count > 1)
+        minimum = (
+            (i, 1, False)
+            for i in blocked
+            if not self._sensenova and i.prefill and i.token_count > 1
+        )
         reclaim = (
             (i, i.token_count, True)
             for i in blocked
@@ -414,7 +457,7 @@ class LoopScheduler(SchedulerInterface):
                 else:
                     span = self._make_span(item.state.request, tail, LoopOp.PRELUDE)
                     selected.append((item.state, span))
-        elif actual[0].op is LoopOp.CODA and self.split_prefill_coda:
+        elif actual[0].op is LoopOp.CODA and self.split_prefill_coda and not self._sensenova:
             budget = self.max_num_scheduled_tokens - sum(item.token_count for item in actual)
             self._append_split_prefill_coda(selected, actual, budget)
         return selected
@@ -525,6 +568,8 @@ class LoopScheduler(SchedulerInterface):
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
             num_tokens = min(num_tokens, self.prefill_chunk_size, prefill_capacity)
+            if self._sensenova and start < request.num_prompt_tokens and num_tokens < available:
+                return None
         if num_tokens <= 0:
             return None
         ready_since_dispatch = (
@@ -561,7 +606,9 @@ class LoopScheduler(SchedulerInterface):
             return
         running, waiting = [], []
         for state in self._request_states.values():
-            if state.request.status == RequestStatus.RUNNING:
+            if state.request.status == RequestStatus.RUNNING or (
+                self._sensenova and state.request.is_finished() and state.num_in_flight_spans
+            ):
                 running.append(state)
             elif (
                 state.request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
@@ -573,7 +620,11 @@ class LoopScheduler(SchedulerInterface):
         for state in running:
             if state.request.status == RequestStatus.RUNNING:
                 yield state
-        num_running = sum(state.request.status == RequestStatus.RUNNING for state in running)
+        num_running = sum(
+            state.request.status == RequestStatus.RUNNING
+            or (self._sensenova and state.num_in_flight_spans > 0)
+            for state in running
+        )
         available = max(0, self.max_num_active_seqs - num_running)
         if self._pause_state == PauseState.PAUSED_NEW or (throttle_prefills and num_running):
             available = 0
@@ -721,6 +772,8 @@ class LoopScheduler(SchedulerInterface):
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
             count = min(count, self.prefill_chunk_size)
+            if self._sensenova and count < request.num_prompt_tokens - start:
+                return None
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or not state.known_to_worker
@@ -786,12 +839,41 @@ class LoopScheduler(SchedulerInterface):
         block, count = work.speculative_block, work.token_count
         reserve = start + (block.token_count if block is not None else count)
         reserve -= request.num_computed_tokens + hit_count
-        blocks = reserve_slots(self._kv_cache_manager, request, reserve, hit_blocks, hit_count)
+        lookahead_tokens = 0
+        if (
+            self._sensenova
+            and not state.spans
+            and request.status
+            in (
+                RequestStatus.WAITING,
+                RequestStatus.PREEMPTED,
+            )
+        ):
+            target_tokens = min(
+                request.num_prompt_tokens + max(request.max_tokens - 1, 0),
+                self.max_model_len,
+            )
+            lookahead_tokens = max(target_tokens - start - count, 0)
+        blocks = reserve_slots(
+            self._kv_cache_manager,
+            request,
+            reserve,
+            hit_blocks,
+            hit_count,
+            num_lookahead_tokens=lookahead_tokens,
+        )
         if blocks is None and block is not None:
             # Speculative positions are optional. Keep decode moving under KV pressure.
             reserve -= block.token_count - count
             work.speculative_block = None
-            blocks = reserve_slots(self._kv_cache_manager, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                self._kv_cache_manager,
+                request,
+                reserve,
+                hit_blocks,
+                hit_count,
+                num_lookahead_tokens=lookahead_tokens,
+            )
         if (
             blocks is None
             and allow_preemption
@@ -831,6 +913,9 @@ class LoopScheduler(SchedulerInterface):
     def _try_preempt_for_kv(
         self, waiting: _RequestState, selected: Sequence[tuple[_RequestState, LoopSpan]]
     ) -> bool:
+        if self._sensenova:
+            # Per-visit GDN state has no preemption snapshot or replay contract.
+            return False
         selected_ids = {span.request_id for _, span in selected}
         for victim in reversed(self._request_states.values()):
             request = victim.request
@@ -1127,6 +1212,9 @@ class LoopScheduler(SchedulerInterface):
                 for state in self._request_states.values()
                 if state.request.status == RequestStatus.RUNNING
             ]
+            if self._sensenova and running:
+                # Resetting live GDN state would require a validated replay path.
+                return False
             if self._submissions_by_output_id or any(
                 not self._can_replay(state.request) for state in running
             ):

@@ -191,6 +191,7 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mode=selected_mode),
         parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="inkling2")),
         cache_config=object(),
     )
 

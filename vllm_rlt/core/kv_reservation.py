@@ -78,6 +78,8 @@ def reserve_slots(
     num_tokens: int,
     hit_blocks: KVCacheBlocks,
     hit_count: int,
+    *,
+    num_lookahead_tokens: int = 0,
 ) -> KVCacheBlocks | None:
     # Publish prefix blocks only after the terminal operation completes.
     return kv_cache_manager.allocate_slots(
@@ -85,9 +87,9 @@ def reserve_slots(
         num_tokens,
         num_new_computed_tokens=hit_count,
         new_computed_blocks=hit_blocks,
+        num_lookahead_tokens=num_lookahead_tokens,
         delay_cache_blocks=True,
     )
-
 
 def commit_reservation(
     state: _RequestState, work: _SpanProgress, blocks: KVCacheBlocks, hit_count: int
