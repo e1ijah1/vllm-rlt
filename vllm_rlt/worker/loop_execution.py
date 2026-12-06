@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, _PreparedGraphCache
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
@@ -40,7 +40,7 @@ class PreparedBatch:
     input_batch: InputBatch
     attn_inputs: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None = None
     attn_metadata: dict[str, object] | None = None
-    attn_metadata_layout: tuple | None = None
+    graph_cache: _PreparedGraphCache | None = None
     packed_state: PackedLoopState | None = None
     decode_slots_prepared: bool = False
     keep_model_state: bool = True
@@ -75,6 +75,7 @@ class LoopExecution:
     core_row_positions: NDArray[np.int32] | None = field(init=False, default=None)
     core_groups: tuple[CompactCoreGroup, ...] = field(init=False, default=())
     packed_core_metadata: tuple = field(init=False, default=())
+    decode_slot_capacity: int = field(init=False, default=0)
     # Span order follows the physical InputBatch layout.
     ordered_spans: tuple[LoopSpan, ...] = field(init=False, default=())
     exit_depths: dict[str, int] = field(init=False, default_factory=dict)

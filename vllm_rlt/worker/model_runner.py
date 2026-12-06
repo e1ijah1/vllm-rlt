@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
-from typing import Any, TypeAlias, cast
+from functools import wraps
+from threading import RLock
+from typing import Any, ParamSpec, TypeAlias, cast
 
 import torch
 from vllm import envs
@@ -14,10 +18,13 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
+from vllm.v1.worker.gpu import buffer_utils
+from vllm.v1.worker.gpu import model_runner as mrv2
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool, set_default_max_concurrency
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
@@ -46,13 +53,68 @@ ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
 ForwardResult: TypeAlias = ModelRunnerOutput | IntermediateTensors | None
 
 
+_InitParams = ParamSpec("_InitParams")
+_runner_uva_capacity: ContextVar[int | None] = ContextVar("rlt_runner_uva_capacity", default=None)
+_uva_default_lock = RLock()
+
+
+def _uva_constructor(init: Callable[_InitParams, None]) -> Callable[_InitParams, None]:
+    @wraps(init)
+    def allocate(*args: _InitParams.args, **kwargs: _InitParams.kwargs) -> None:
+        with _uva_default_lock:
+            capacity = _runner_uva_capacity.get()
+            previous = buffer_utils._DEFAULT_MAX_CONCURRENCY
+            if capacity is None or capacity == previous:
+                return init(*args, **kwargs)
+            set_default_max_concurrency(capacity)
+            try:
+                return init(*args, **kwargs)
+            finally:
+                set_default_max_concurrency(previous)
+
+    return allocate
+
+
+def _set_native_uva_default(n: int) -> None:
+    with _uva_default_lock:
+        set_default_max_concurrency(n)
+
+
+def _set_batch_uva_default(n: int) -> None:
+    if _runner_uva_capacity.get() is None:
+        _set_native_uva_default(n)
+
+
+# These are the pin's two default readers and its only runner-side setter.
+# Scope the override to allocation so runners can interleave model/KV setup.
+UvaBufferPool.__init__ = _uva_constructor(UvaBufferPool.__init__)  # type: ignore[method-assign]
+buffer_utils.StagedWriteTensor.__init__ = _uva_constructor(  # type: ignore[method-assign]
+    buffer_utils.StagedWriteTensor.__init__
+)
+buffer_utils.set_default_max_concurrency = _set_native_uva_default
+mrv2.set_default_max_concurrency = _set_batch_uva_default
+
+
+@contextmanager
+def _loop_uva_defaults(capacity: int) -> Iterator[None]:
+    token = _runner_uva_capacity.set(capacity)
+    try:
+        yield
+    finally:
+        _runner_uva_capacity.reset(token)
+
+
 class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
 
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
-        super().__init__(vllm_config, device)
+        layout = LoopLayout.from_model_config(vllm_config.model_config)
+        stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
+        self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
+        with _loop_uva_defaults(self._uva_capacity):
+            super().__init__(vllm_config, device)
         self._loop_cudagraph_manager = (
             LoopCudaGraphManager(vllm_config, graph_mode)
             if graph_mode not in (None, CUDAGraphMode.NONE)
@@ -62,7 +124,6 @@ class LoopModelRunner(GPUModelRunner):
         self._draft_states: LoopStateStore = {}
         self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
         self._loop_input_builder = LoopInputBuilder()
-        self._uva_capacity = max(2, vllm_config.max_concurrent_batches)
         self._uva_pending_events: deque[torch.cuda.Event] = deque()
         self._uva_current_event: torch.cuda.Event | None = None
         self._uva_current_event_recorded = False
@@ -105,6 +166,14 @@ class LoopModelRunner(GPUModelRunner):
                 self.max_num_reqs, torch.int64, self._uva_capacity
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
+
+    def load_model(self, *args: Any, **kwargs: Any) -> None:
+        with _loop_uva_defaults(self._uva_capacity):
+            return super().load_model(*args, **kwargs)
+
+    def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
+        with _loop_uva_defaults(self._uva_capacity):
+            return super().initialize_kv_cache(*args, **kwargs)
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -277,12 +346,25 @@ class LoopModelRunner(GPUModelRunner):
             and not any(span.block_start is not None for span in scheduler_output.spans)
             and self._supports_input_layout(scheduler_output.spans)
         )
-        merge_core = (
-            op is LoopOp.CORE
-            and contains_prefill
-            and self._prefill_pipeline
+        ordinary_decode = (
+            self._prefill_pipeline
             and partition_core
+            and not contains_prefill
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and all(
+                span.token_count == 1 and not span.check_exit and span.block_start is None
+                for span in scheduler_output.spans
+            )
             and self._supports_input_layout(scheduler_output.spans)
+        )
+        merge_core = op is LoopOp.CORE and (
+            (ordinary_decode and not mixed_depth)
+            or (
+                contains_prefill
+                and self._prefill_pipeline
+                and partition_core
+                and self._supports_input_layout(scheduler_output.spans)
+            )
         )
         if merge_core and mixed_prefill:
             # The same request can appear at several depths with different
@@ -341,6 +423,8 @@ class LoopModelRunner(GPUModelRunner):
                 and merge_core
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
+            if ordinary_decode:
+                step.decode_slot_capacity = self.max_num_reqs
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
@@ -544,7 +628,26 @@ class LoopModelRunner(GPUModelRunner):
         output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )
-        return output, mask_draft_samples(loop_execution.get(), num_sampled), num_rejected
+        step = loop_execution.get()
+        if (
+            step is not None
+            and step.op is LoopOp.CORE
+            and getattr(self.model, "rlt_core_samples", False)
+        ):
+            # A prefill chunk on its last loop can advance without emitting a token.
+            pending = [
+                i
+                for i, span in enumerate(step.ordered_spans)
+                if not span.last_core
+                and not span.sample
+                and span.request_id not in step.exit_depths
+            ]
+            if pending:
+                rows = async_tensor_h2d(pending, device=num_sampled.device, dtype=torch.long)
+                step.uncommitted_row_ids = rows
+                num_sampled = num_sampled.clone()
+                num_sampled.index_fill_(0, rows, 0)
+        return output, mask_draft_samples(step, num_sampled), num_rejected
 
     def postprocess_sampled(
         self,
